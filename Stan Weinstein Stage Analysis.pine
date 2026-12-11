@@ -1,0 +1,356 @@
+//@version=6
+indicator("Stan Weinstein Stage Analysis", shorttitle="Stage Analysis", overlay=true, max_labels_count=500)
+
+// ============================================================================
+// INPUTS
+// ============================================================================
+grpMA    = "Moving Average & Slope"
+maLen          = input.int(30, "MA Length (Weekly base)", minval=5, group=grpMA)
+maType         = input.string("SMA", "MA Type", options=["SMA", "EMA", "WMA"], group=grpMA)
+slopeLen       = input.int(4, "Slope Lookback (Weekly base)", minval=1, group=grpMA)
+flatSlopePct   = input.float(0.75, "Flat Slope Threshold (%)", minval=0.05, step=0.05, group=grpMA,
+                     tooltip="MA slope within +/- this % is treated as flat (Stage 1 / Stage 3).")
+autoScaleDaily = input.bool(true, "Auto-Scale Parameters on Daily (5x)", group=grpMA,
+                     tooltip="Automatically converts 30-week SMA to 150-day SMA, 4-week slope to 20-day, 52-week RS to 260-day, etc. on Daily charts.")
+
+grpStage = "Stage & Box Detection"
+confirmBars    = input.int(2, "Confirmation Bars (Weekly base)", minval=1, maxval=10, group=grpStage,
+                     tooltip="Consecutive bars required to confirm non-breakout stage transitions and filter whipsaws.")
+boxInitLen     = input.int(6, "Stage Box Seed Lookback (Weekly base)", minval=2, maxval=26, group=grpStage,
+                     tooltip="Initial lookback used to anchor the Stage 1 base or Stage 3 top range when entering the stage.")
+nearMaPct      = input.float(6.0, "MA Proximity Band (%)", minval=1.0, maxval=25.0, step=0.5, group=grpStage,
+                     tooltip="Distance from MA used to recognize stabilization during basing/topping.")
+
+grpRS    = "Relative Strength (Mansfield RS)"
+benchSymbol    = input.symbol("NSE:NIFTY", "Benchmark Symbol", group=grpRS)
+rsLen          = input.int(52, "Mansfield RS Baseline (Weekly base)", minval=10, group=grpRS)
+
+grpVol   = "Volume Confirmation"
+volLen         = input.int(10, "Volume Average Length (Weekly base)", minval=2, group=grpVol)
+volMult        = input.float(2.0, "Breakout Volume Multiplier (x)", minval=1.0, step=0.1, group=grpVol,
+                     tooltip="Minimum volume multiple vs average to flag a Volume-Confirmed Stage 2 Breakout.")
+
+grpUI    = "Display & Dashboard"
+showBg         = input.bool(true, "Show Stage Background Shading", group=grpUI)
+showBox        = input.bool(true, "Show Stage 1 Base / Stage 3 Top Range", group=grpUI)
+showLabels     = input.bool(true, "Show Stage Transition Labels", group=grpUI)
+showTable      = input.bool(true, "Show Info Dashboard", group=grpUI)
+tablePosInput  = input.string("bottom_right", "Dashboard Position",
+                     options=["bottom_right", "top_right", "bottom_left", "top_left"], group=grpUI)
+
+// ============================================================================
+// TIMEFRAME SCALING (WEEKLY / DAILY)
+// ============================================================================
+int tfMult         = (autoScaleDaily and timeframe.isdaily) ? 5 : 1
+int effMaLen       = maLen * tfMult
+int effSlopeLen    = slopeLen * tfMult
+int effRsLen       = rsLen * tfMult
+int effVolLen      = volLen * tfMult
+int effBoxInit     = boxInitLen * tfMult
+int effConfirm     = confirmBars * (tfMult == 5 ? 3 : 1)
+int effFlatConfirm = math.max(effConfirm + 1, 4 * (tfMult == 5 ? 3 : 1))
+
+// ============================================================================
+// CORE CALCULATIONS
+// ============================================================================
+float ma = switch maType
+    "EMA" => ta.ema(close, effMaLen)
+    "WMA" => ta.wma(close, effMaLen)
+    => ta.sma(close, effMaLen)
+
+float maPast       = ma[effSlopeLen]
+float maSlopePct   = (not na(ma) and not na(maPast) and maPast != 0.0) ? ((ma - maPast) / maPast) * 100.0 : na
+float priceVsMaPct = (not na(ma) and ma != 0.0) ? ((close - ma) / ma) * 100.0 : na
+
+// Mansfield Relative Strength vs Benchmark (e.g., NSE:NIFTY)
+float benchClose  = request.security(benchSymbol, timeframe.period, close, gaps=barmerge.gaps_off, lookahead=barmerge.lookahead_off)
+float rsRatio     = (not na(benchClose) and benchClose != 0.0) ? (close / benchClose) : na
+float rsBase      = ta.sma(rsRatio, effRsLen)
+float mansfieldRS = (not na(rsRatio) and not na(rsBase) and rsBase != 0.0) ? ((rsRatio / rsBase) - 1.0) * 100.0 : na
+
+// Volume vs Average
+float avgVol   = ta.sma(volume, effVolLen)
+float volRatio = (not na(avgVol) and avgVol > 0.0) ? (volume / avgVol) : na
+
+// Seed levels for Base (Stage 1) and Top (Stage 3) boxes
+float initBoxHigh = ta.highest(high, effBoxInit)
+float initBoxLow  = ta.lowest(low, effBoxInit)
+
+// Regime flags
+bool aboveMa      = not na(ma) and close > ma
+bool belowMa      = not na(ma) and close < ma
+bool maRising     = not na(maSlopePct) and maSlopePct > flatSlopePct
+bool maFalling    = not na(maSlopePct) and maSlopePct < -flatSlopePct
+bool maFlat       = not na(maSlopePct) and not maRising and not maFalling
+bool maNotFalling = not na(maSlopePct) and maSlopePct >= -flatSlopePct
+bool maNotRising  = not na(maSlopePct) and maSlopePct <= flatSlopePct
+
+// Consecutive bar counters
+var int barsAboveMa      = 0
+var int barsBelowMa      = 0
+var int barsMaFlat       = 0
+var int barsMaNotFalling = 0
+
+barsAboveMa      := aboveMa      ? barsAboveMa + 1      : 0
+barsBelowMa      := belowMa      ? barsBelowMa + 1      : 0
+barsMaFlat       := maFlat       ? barsMaFlat + 1       : 0
+barsMaNotFalling := maNotFalling ? barsMaNotFalling + 1 : 0
+
+// ============================================================================
+// STAN WEINSTEIN STAGE STATE MACHINE
+// ============================================================================
+var int   stage       = na
+var int   barsInStage = 0
+var float boxHigh     = na
+var float boxLow      = na
+
+int   prevStage   = stage
+float prevBoxHigh = boxHigh
+float prevBoxLow  = boxLow
+
+if not na(ma) and not na(maSlopePct)
+    if na(prevStage)
+        // Initial stage classification once MA & slope are ready
+        if aboveMa and maRising
+            stage := 2
+        else if belowMa and maFalling
+            stage := 4
+        else if aboveMa
+            stage := 1
+        else
+            stage := 3
+        barsInStage := 1
+        if stage == 1 or stage == 3
+            boxHigh := initBoxHigh
+            boxLow  := initBoxLow
+    else
+        int nextStage = prevStage
+
+        if prevStage == 1
+            // Stage 1 (Basing) -> Stage 2 (Breakout) or Stage 4 (Failed base breakdown)
+            bool brokeBaseHigh = not na(prevBoxHigh) and close > prevBoxHigh
+            bool brokeBaseLow  = not na(prevBoxLow)  and close < prevBoxLow
+            if (brokeBaseHigh and aboveMa and maNotFalling) or (barsAboveMa >= effConfirm and maRising)
+                nextStage := 2
+            else if (brokeBaseLow and belowMa and maFalling) or (barsBelowMa >= effConfirm and maFalling and priceVsMaPct < -nearMaPct * 0.5)
+                nextStage := 4
+
+        else if prevStage == 2
+            // Stage 2 (Advancing) -> Stage 3 (Topping) or Stage 4 (Sharp crash)
+            if maFalling and barsBelowMa >= effConfirm and priceVsMaPct < -nearMaPct
+                nextStage := 4
+            else if (maNotRising and barsBelowMa >= effConfirm) or (barsMaFlat >= effFlatConfirm and priceVsMaPct <= nearMaPct * 0.5 and close < open)
+                nextStage := 3
+
+        else if prevStage == 3
+            // Stage 3 (Topping) -> Stage 4 (Breakdown) or Stage 2 (Re-accumulation breakout)
+            bool brokeTopLow  = not na(prevBoxLow)  and close < prevBoxLow
+            bool brokeTopHigh = not na(prevBoxHigh) and close > prevBoxHigh
+            if (brokeTopLow and belowMa and maNotRising) or (barsBelowMa >= effConfirm and maFalling)
+                nextStage := 4
+            else if (brokeTopHigh and aboveMa and maNotFalling) or (barsAboveMa >= effConfirm and maRising)
+                nextStage := 2
+
+        else if prevStage == 4
+            // Stage 4 (Declining) -> Stage 1 (Basing) or Stage 2 (Rare V-recovery)
+            if maRising and barsAboveMa >= effConfirm + 1 and priceVsMaPct > 0.0
+                nextStage := 2
+            else if (maNotFalling and (barsAboveMa >= 1 or (barsMaNotFalling >= effConfirm and priceVsMaPct > -nearMaPct))) or (barsAboveMa >= effConfirm and maSlopePct > -flatSlopePct * 2.0)
+                nextStage := 1
+
+        stage := nextStage
+
+        if stage != prevStage
+            barsInStage := 1
+            if stage == 1 or stage == 3
+                boxHigh := initBoxHigh
+                boxLow  := initBoxLow
+            else
+                boxHigh := na
+                boxLow  := na
+        else
+            barsInStage += 1
+            if stage == 1 or stage == 3
+                boxHigh := na(prevBoxHigh) ? high : math.max(prevBoxHigh, high)
+                boxLow  := na(prevBoxLow)  ? low  : math.min(prevBoxLow, low)
+
+bool stageChanged = not na(prevStage) and not na(stage) and stage != prevStage
+bool volConfirmed = (not na(volRatio) and volRatio >= volMult) or (not na(volRatio[1]) and volRatio[1] >= volMult and close[1] > open[1])
+bool volBreakout  = stageChanged and stage == 2 and volConfirmed
+
+// ============================================================================
+// COLORS & HELPERS
+// ============================================================================
+color cS1    = #EAB308
+color cS1Low = #CA8A04
+color cS2    = #16A34A
+color cS3    = #F28C18
+color cS3Low = #D97706
+color cS4    = #DC2626
+
+color stageColor = switch stage
+    1 => cS1
+    2 => cS2
+    3 => cS3
+    4 => cS4
+    => color.gray
+
+color stageBg = switch stage
+    1 => color.new(cS1, 90)
+    2 => color.new(cS2, 92)
+    3 => color.new(cS3, 90)
+    4 => color.new(cS4, 92)
+    => na
+
+stageName(int s) =>
+    switch s
+        1 => "Stage 1 (Basing)"
+        2 => "Stage 2 (Advancing)"
+        3 => "Stage 3 (Topping)"
+        4 => "Stage 4 (Declining)"
+        => "N/A"
+
+fmtSigned(float val, string suffix) =>
+    na(val) ? "N/A" : (val >= 0.0 ? "+" : "") + str.tostring(val, "0.00") + suffix
+
+// ============================================================================
+// PLOTS & LABELS
+// ============================================================================
+plot(ma, title="Stage MA", color=stageColor, linewidth=2)
+
+plot(showBox and stage == 1 ? boxHigh : na, title="Stage 1 Base High (Breakout)", color=cS1,    linewidth=2, style=plot.style_linebr)
+plot(showBox and stage == 1 ? boxLow  : na, title="Stage 1 Base Low (Support)",   color=cS1Low, linewidth=2, style=plot.style_linebr)
+plot(showBox and stage == 3 ? boxHigh : na, title="Stage 3 Top High (Resistance)", color=cS3,   linewidth=2, style=plot.style_linebr)
+plot(showBox and stage == 3 ? boxLow  : na, title="Stage 3 Top Low (Breakdown)",   color=cS3Low, linewidth=2, style=plot.style_linebr)
+
+bgcolor(showBg and not na(stage) ? stageBg : na, title="Stage Background")
+
+if showLabels and stageChanged
+    string lblText = switch stage
+        1 => "Stage 1"
+        2 => volBreakout ? "Stage 2\nVolume breakout" : "Stage 2"
+        3 => "Stage 3"
+        4 => "Stage 4"
+        => ""
+    bool isBottomBadge = (stage == 1 or stage == 2)
+    label.new(
+        bar_index,
+        isBottomBadge ? low : high,
+        text      = lblText,
+        yloc      = isBottomBadge ? yloc.belowbar : yloc.abovebar,
+        style     = isBottomBadge ? label.style_label_up : label.style_label_down,
+        color     = stageColor,
+        textcolor = color.white,
+        size      = size.small
+    )
+
+// ============================================================================
+// INFO DASHBOARD TABLE
+// ============================================================================
+string dashPos = switch tablePosInput
+    "top_right"   => position.top_right
+    "bottom_left" => position.bottom_left
+    "top_left"    => position.top_left
+    => position.bottom_right
+
+var table dash = table.new(
+    dashPos, 2, 8,
+    bgcolor      = color.new(#2A2E39, 10),
+    border_width = 1,
+    border_color = color.new(#434651, 30),
+    frame_width  = 1,
+    frame_color  = color.new(#434651, 15)
+)
+var bool dashMerged = false
+
+if showTable and barstate.islast and not na(stage)
+    string headerTitle = switch stage
+        1 => "STAGE 1 · BASING"
+        2 => "STAGE 2 · ADVANCING"
+        3 => "STAGE 3 · TOPPING"
+        4 => "STAGE 4 · DECLINING"
+        => "STAGE ANALYSIS"
+
+    string headerSub = switch stage
+        1 => "Basing. Sellers exhausted, building a base. Watch for breakout."
+        2 => "Uptrend. Price above a rising MA. Weinstein's buy / hold zone."
+        3 => "Topping. Momentum fading, distribution phase. Protect profits."
+        4 => "Downtrend. Price below a falling MA. Stay away."
+        => ""
+
+    string unitPlural = timeframe.isweekly ? "Weeks" : timeframe.isdaily ? "Days" : timeframe.ismonthly ? "Months" : "Bars"
+    string unitShort  = timeframe.isweekly ? "wk"    : timeframe.isdaily ? "d"    : timeframe.ismonthly ? "mo"     : "bar"
+    string volPrefix  = timeframe.isweekly ? "Weekly": timeframe.isdaily ? "Daily": timeframe.ismonthly ? "Monthly": "Bar"
+
+    color bgDark  = color.new(#2A2E39, 12)
+    color bgSub   = color.new(#1E222D, 10)
+    color txtDim  = #D1D4DC
+    color txtGood = #22C55E
+    color txtBad  = #EF4444
+    color txtFlat = #EAB308
+
+    color slopeCol = na(maSlopePct)   ? txtDim : maRising ? txtGood : maFalling ? txtBad : txtFlat
+    color distCol  = na(priceVsMaPct) ? txtDim : priceVsMaPct >= 0.0 ? txtGood : txtBad
+    color rsCol    = na(mansfieldRS)  ? txtDim : mansfieldRS >= 0.0 ? txtGood : txtBad
+    color volCol   = na(volRatio)     ? txtDim : volRatio >= volMult ? txtGood : color.white
+
+    string boxText = (stage == 1 or stage == 3) and not na(boxLow) and not na(boxHigh)
+         ? str.tostring(boxLow, format.mintick) + " – " + str.tostring(boxHigh, format.mintick)
+         : "-"
+
+    string volText = na(volRatio)
+         ? "N/A"
+         : str.tostring(volRatio, "0.00") + "x" + (volRatio >= volMult ? " (High)" : "")
+
+    // Row 0: Stage header
+    table.cell(dash, 0, 0, headerTitle, text_color=color.white, bgcolor=stageColor, text_size=size.normal, text_halign=text.align_center)
+    // Row 1: Action guidance
+    table.cell(dash, 0, 1, headerSub, text_color=#E5E7EB, bgcolor=bgSub, text_size=size.small, text_halign=text.align_left)
+
+    // Row 2: Duration in stage
+    table.cell(dash, 0, 2, unitPlural + " in stage", text_color=txtDim, bgcolor=bgDark, text_size=size.small, text_halign=text.align_left)
+    table.cell(dash, 1, 2, str.tostring(barsInStage), text_color=color.white, bgcolor=bgDark, text_size=size.small, text_halign=text.align_center)
+
+    // Row 3: MA Slope
+    string slopeLabel = str.tostring(effMaLen) + "-" + unitShort + " " + maType + " slope (" + str.tostring(effSlopeLen) + " " + unitShort + ")"
+    table.cell(dash, 0, 3, slopeLabel, text_color=txtDim, bgcolor=bgDark, text_size=size.small, text_halign=text.align_left)
+    table.cell(dash, 1, 3, fmtSigned(maSlopePct, "%"), text_color=slopeCol, bgcolor=bgDark, text_size=size.small, text_halign=text.align_center)
+
+    // Row 4: Price vs MA
+    table.cell(dash, 0, 4, "Price vs MA", text_color=txtDim, bgcolor=bgDark, text_size=size.small, text_halign=text.align_left)
+    table.cell(dash, 1, 4, fmtSigned(priceVsMaPct, "%"), text_color=distCol, bgcolor=bgDark, text_size=size.small, text_halign=text.align_center)
+
+    // Row 5: Stage Box Range
+    table.cell(dash, 0, 5, "Stage box (low – high)", text_color=txtDim, bgcolor=bgDark, text_size=size.small, text_halign=text.align_left)
+    table.cell(dash, 1, 5, boxText, text_color=(stage == 1 ? cS1 : stage == 3 ? cS3 : txtDim), bgcolor=bgDark, text_size=size.small, text_halign=text.align_center)
+
+    // Row 6: Mansfield RS vs Benchmark
+    table.cell(dash, 0, 6, "Mansfield RS vs " + benchSymbol, text_color=txtDim, bgcolor=bgDark, text_size=size.small, text_halign=text.align_left)
+    table.cell(dash, 1, 6, fmtSigned(mansfieldRS, ""), text_color=rsCol, bgcolor=bgDark, text_size=size.small, text_halign=text.align_center)
+
+    // Row 7: Volume vs Average
+    table.cell(dash, 0, 7, volPrefix + " volume vs avg", text_color=txtDim, bgcolor=bgDark, text_size=size.small, text_halign=text.align_left)
+    table.cell(dash, 1, 7, volText, text_color=volCol, bgcolor=bgDark, text_size=size.small, text_halign=text.align_center)
+
+    if not dashMerged
+        table.merge_cells(dash, 0, 0, 1, 0)
+        table.merge_cells(dash, 0, 1, 1, 1)
+        dashMerged := true
+
+// ============================================================================
+// ALERTS
+// ============================================================================
+alertcondition(stageChanged,                   title="Any Stage Change",                  message="{{ticker}} ({{interval}}): Weinstein Stage changed at {{close}}")
+alertcondition(stageChanged and stage == 1,    title="Entered Stage 1 (Basing)",          message="{{ticker}} ({{interval}}): Entered Stage 1 (Basing) at {{close}}")
+alertcondition(stageChanged and stage == 2,    title="Entered Stage 2 (Advancing)",       message="{{ticker}} ({{interval}}): Entered Stage 2 (Advancing Breakout) at {{close}}")
+alertcondition(volBreakout,                    title="Stage 2 Volume-Confirmed Breakout", message="{{ticker}} ({{interval}}): Stage 2 VOLUME-CONFIRMED BREAKOUT at {{close}}")
+alertcondition(stageChanged and stage == 3,    title="Entered Stage 3 (Topping)",         message="{{ticker}} ({{interval}}): Entered Stage 3 (Topping) at {{close}}")
+alertcondition(stageChanged and stage == 4,    title="Entered Stage 4 (Declining)",       message="{{ticker}} ({{interval}}): Entered Stage 4 (Declining Breakdown) at {{close}}")
+
+if stageChanged
+    string alertMsg = syminfo.ticker + " (" + timeframe.period + "): " + stageName(prevStage) + " -> " + stageName(stage)
+         + (volBreakout ? " [VOLUME BREAKOUT]" : "")
+         + " | Price: " + str.tostring(close, format.mintick)
+         + " | Mansfield RS: " + fmtSigned(mansfieldRS, "")
+         + " | Vol: " + (na(volRatio) ? "N/A" : str.tostring(volRatio, "0.00") + "x")
+    alert(alertMsg, alert.freq_once_per_bar_close)
