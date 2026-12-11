@@ -19,9 +19,13 @@ boxMaxLen    = input.int(26, "Max Stage Box Rolling Window (Weekly base)", minva
 confirmBars  = input.int(2, "Confirmation Bars (Weekly base)", minval=1, maxval=6, group=grpStage)
 crashDistPct = input.float(8.0, "Breakdown Override Distance (%)", minval=3.0, maxval=25.0, step=0.5, group=grpStage, tooltip="% below falling MA that confirms a decisive Stage 4 breakdown.")
 
-grpRS = "Relative Strength (Mansfield RS)"
-benchSymbol  = input.symbol("NSE:NIFTY", "Benchmark Symbol", group=grpRS)
-rsLen        = input.int(52, "Mansfield RS Baseline (Weekly base)", minval=10, group=grpRS)
+grpRS = "Relative Strength (Mansfield RS, RS Rating & RS Line)"
+benchSymbol   = input.symbol("NSE:NIFTY", "Benchmark Symbol", group=grpRS)
+rsLen         = input.int(52, "Mansfield RS Baseline (Weekly base)", minval=10, group=grpRS)
+showRsLine    = input.bool(true, "Show Blue RS Line on Chart", group=grpRS)
+rsLineScale   = input.float(1.0, "RS Line Vertical Scale", minval=0.1, maxval=5.0, step=0.1, group=grpRS, tooltip="Moves the blue RS line higher or lower on the chart without distorting its shape.")
+showRsNewHigh = input.bool(true, "Show RS New High Dots", group=grpRS)
+rsNewHighLen  = input.int(40, "RS New High Lookback (Weekly base)", minval=10, maxval=104, group=grpRS)
 
 grpVol = "Volume Confirmation"
 volLen       = input.int(10, "Prior Volume Avg Length (Weekly base)", minval=2, group=grpVol)
@@ -35,7 +39,7 @@ showTable     = input.bool(true, "Show Info Dashboard", group=grpUI)
 tablePosInput = input.string("bottom_right", "Dashboard Position", options=["bottom_right", "top_right", "bottom_left", "top_left"], group=grpUI)
 
 // ============================================================================
-// WEINSTEIN STAGE STATE MACHINE
+// HELPER FUNCTIONS
 // ============================================================================
 f_calc_ma(float src, int len, string typ) =>
     switch typ
@@ -43,6 +47,44 @@ f_calc_ma(float src, int len, string typ) =>
         "WMA" => ta.wma(src, len)
         => ta.sma(src, len)
 
+// IBD / O'Neil weighted 12-month performance (40% Q1 + 20% Q2 + 20% Q3 + 20% Q4)
+f_weighted_perf(float src, int q1, int q2, int q3, int q4) =>
+    float c1 = src[q1]
+    float c2 = src[q2]
+    float c3 = src[q3]
+    float c4 = src[q4]
+    bool valid = not na(src) and not na(c1) and not na(c2) and not na(c3) and not na(c4) and c1 != 0.0 and c2 != 0.0 and c3 != 0.0 and c4 != 0.0
+    valid ? (0.4 * (src / c1) + 0.2 * (src / c2) + 0.2 * (src / c3) + 0.2 * (src / c4)) : na
+
+// NSE-calibrated all-cap percentile mapping (100 = matches benchmark -> ~52; 116 -> 80; 127 -> 88; 148 -> 95)
+f_score_to_rating(float raw) =>
+    float r = na
+    if not na(raw)
+        if raw <= 50.0
+            r := 1.0
+        else if raw <= 72.0
+            r := 1.0 + (raw - 50.0) * 9.0 / 22.0
+        else if raw <= 84.0
+            r := 10.0 + (raw - 72.0) * 15.0 / 12.0
+        else if raw <= 99.0
+            r := 25.0 + (raw - 84.0) * 25.0 / 15.0
+        else if raw <= 108.0
+            r := 50.0 + (raw - 99.0) * 20.0 / 9.0
+        else if raw <= 116.0
+            r := 70.0 + (raw - 108.0) * 10.0 / 8.0
+        else if raw <= 127.0
+            r := 80.0 + (raw - 116.0) * 8.0 / 11.0
+        else if raw <= 148.0
+            r := 88.0 + (raw - 127.0) * 7.0 / 21.0
+        else if raw <= 200.0
+            r := 95.0 + (raw - 148.0) * 4.0 / 52.0
+        else
+            r := 99.0
+    na(r) ? na : int(math.max(1, math.min(99, math.round(r))))
+
+// ============================================================================
+// WEINSTEIN STAGE STATE MACHINE
+// ============================================================================
 f_stage_engine(int _maLen, string _maType, int _slopeLen, float _flatPct, int _minBase, int _minTop, int _boxSeed, int _boxMax, int _confirm, float _crashPct, int _volLen, float _volMult, int _volWin) =>
     float _ma         = f_calc_ma(close, _maLen, _maType)
     float _maPast     = _ma[_slopeLen]
@@ -207,14 +249,45 @@ bool  volConfirmed = useWeeklyLock ? wVolConf : nVolConf
 
 float priceVsMaPct = (not na(ma) and ma != 0.0) ? ((close - ma) / ma) * 100.0 : na
 
-// Mansfield Relative Strength vs Benchmark
-int   dailyRsLen  = int(math.round(rsLen * 252.0 / 52.0))
-int   rsSmaBars   = timeframe.isdaily ? dailyRsLen : rsLen
-float benchClose  = request.security(benchSymbol, useWeeklyLock ? lockTf : timeframe.period, close, gaps=barmerge.gaps_off, lookahead=barmerge.lookahead_off)
+// ============================================================================
+// MANSFIELD RS, RS RATING (1-99) & BLUE RS LINE
+// ============================================================================
+int    dailyRsLen = int(math.round(rsLen * 252.0 / 52.0))
+int    rsSmaBars  = timeframe.isdaily ? dailyRsLen : rsLen
+string rsTf       = useWeeklyLock ? lockTf : timeframe.period
+
+float benchChart  = request.security(benchSymbol, timeframe.period, close, gaps=barmerge.gaps_off, lookahead=barmerge.lookahead_off)
+float benchClose  = request.security(benchSymbol, rsTf, close, gaps=barmerge.gaps_off, lookahead=barmerge.lookahead_off)
 float symCloseRs  = useWeeklyLock ? request.security(syminfo.tickerid, lockTf, close, gaps=barmerge.gaps_off, lookahead=barmerge.lookahead_off) : close
 float rsRatio     = (not na(benchClose) and benchClose != 0.0 and not na(symCloseRs)) ? (symCloseRs / benchClose) : na
 float rsBase      = ta.sma(rsRatio, rsSmaBars)
 float mansfieldRS = (not na(rsRatio) and not na(rsBase) and rsBase != 0.0) ? ((rsRatio / rsBase) - 1.0) * 100.0 : na
+
+// RS Line plotted on price chart using a constant anchor so the line shape is 100% pure Stock/Benchmark
+var float rsAnchor = na
+if na(rsAnchor) and not na(benchChart) and benchChart > 0.0
+    rsAnchor := benchChart
+
+float rsLine      = (not na(benchChart) and benchChart != 0.0 and not na(rsAnchor)) ? (close / benchChart) * rsAnchor * rsLineScale : na
+int   rsNhBars    = timeframe.isdaily ? rsNewHighLen * 5 : rsNewHighLen
+float rsLineHigh  = ta.highest(rsLine[1], rsNhBars)
+bool  isRsNewHigh = not na(rsLine) and not na(rsLineHigh) and rsLine > rsLineHigh
+
+// RS Rating (IBD 40/20/20/20 weighted 12-month performance vs benchmark)
+int q1 = timeframe.isdaily ? 63  : timeframe.ismonthly ? 3  : 13
+int q2 = timeframe.isdaily ? 126 : timeframe.ismonthly ? 6  : 26
+int q3 = timeframe.isdaily ? 189 : timeframe.ismonthly ? 9  : 39
+int q4 = timeframe.isdaily ? 252 : timeframe.ismonthly ? 12 : 52
+
+float stockPerfNative = f_weighted_perf(close, q1, q2, q3, q4)
+float benchPerfNative = request.security(benchSymbol, timeframe.period, f_weighted_perf(close, q1, q2, q3, q4), gaps=barmerge.gaps_off, lookahead=barmerge.lookahead_off)
+float stockPerfWeekly = request.security(syminfo.tickerid, lockTf, f_weighted_perf(close, 13, 26, 39, 52), gaps=barmerge.gaps_off, lookahead=barmerge.lookahead_off)
+float benchPerfWeekly = request.security(benchSymbol, lockTf, f_weighted_perf(close, 13, 26, 39, 52), gaps=barmerge.gaps_off, lookahead=barmerge.lookahead_off)
+
+float stockPerf = useWeeklyLock ? stockPerfWeekly : stockPerfNative
+float benchPerf = useWeeklyLock ? benchPerfWeekly : benchPerfNative
+float rsRaw     = (not na(stockPerf) and not na(benchPerf) and benchPerf != 0.0) ? (stockPerf / benchPerf) * 100.0 : na
+int   rsRating  = f_score_to_rating(rsRaw)
 
 // Stage transition & breakout flags
 int  prevStage     = stage[1]
@@ -231,6 +304,7 @@ color cS2    = #16A34A
 color cS3    = #F28C18
 color cS3Low = #D97706
 color cS4    = #DC2626
+color cRs    = #2563EB
 
 color stageColor = switch stage
     1 => cS1
@@ -267,6 +341,22 @@ plot(showBox and stage == 1 ? boxLow  : na, title="Stage 1 Base Low (Support)", 
 plot(showBox and stage == 3 ? boxHigh : na, title="Stage 3 Top High (Resistance)", color=cS3,    linewidth=2, style=plot.style_linebr)
 plot(showBox and stage == 3 ? boxLow  : na, title="Stage 3 Top Low (Breakdown)",   color=cS3Low, linewidth=2, style=plot.style_linebr)
 
+// Blue RS Line & RS New High Dots
+plot(showRsLine ? rsLine : na, title="RS Line", color=cRs, linewidth=1)
+plot(showRsLine and showRsNewHigh and isRsNewHigh ? rsLine : na, title="RS New High", color=cRs, style=plot.style_circles, linewidth=3)
+
+var label rsEndLbl = na
+if showRsLine and barstate.islast and not na(rsLine)
+    string rsLblTxt = "RS Rating" + (not na(rsRating) ? " (" + str.tostring(rsRating) + ")" : "")
+    if na(rsEndLbl)
+        rsEndLbl := label.new(bar_index + 2, rsLine, text=rsLblTxt, xloc=xloc.bar_index, yloc=yloc.price, style=label.style_none, textcolor=cRs, size=size.small)
+    else
+        label.set_xy(rsEndLbl, bar_index + 2, rsLine)
+        label.set_text(rsEndLbl, rsLblTxt)
+else if not showRsLine and not na(rsEndLbl)
+    label.delete(rsEndLbl)
+    rsEndLbl := na
+
 bgcolor(showBg and not na(stage) ? stageBg : na, title="Stage Background")
 
 if showLabels and stageChanged
@@ -291,7 +381,7 @@ string dashPos = switch tablePosInput
 var table dash = na
 
 if barstate.isfirst and showTable
-    dash := table.new(dashPos, 2, 8, bgcolor=color.new(#2A2E39, 10), border_width=1, border_color=color.new(#434651, 30), frame_width=1, frame_color=color.new(#434651, 15))
+    dash := table.new(dashPos, 2, 9, bgcolor=color.new(#2A2E39, 10), border_width=1, border_color=color.new(#434651, 30), frame_width=1, frame_color=color.new(#434651, 15))
     table.merge_cells(dash, 0, 0, 1, 0)
     table.merge_cells(dash, 0, 1, 1, 1)
 
@@ -329,10 +419,12 @@ if showTable and not na(dash) and barstate.islast and not na(stage)
     color slopeCol     = na(maSlopePct)   ? txtDim : maRisingNow ? txtGood : maFallingNow ? txtBad : txtFlat
     color distCol      = na(priceVsMaPct) ? txtDim : priceVsMaPct >= 0.0 ? txtGood : txtBad
     color rsCol        = na(mansfieldRS)  ? txtDim : mansfieldRS >= 0.0 ? txtGood : txtBad
+    color rsRatCol     = na(rsRating)     ? txtDim : rsRating >= 80 ? txtGood : rsRating >= 50 ? txtFlat : txtBad
     color volCol       = na(volRatio)     ? txtDim : volRatio >= volMult ? txtGood : color.white
 
-    string boxText = (stage == 1 or stage == 3) and not na(boxLow) and not na(boxHigh) ? str.tostring(boxLow, format.mintick) + " – " + str.tostring(boxHigh, format.mintick) : "-"
-    string volText = na(volRatio) ? "N/A" : str.tostring(volRatio, "0.00") + "x" + (volRatio >= volMult ? " (High)" : "")
+    string boxText   = (stage == 1 or stage == 3) and not na(boxLow) and not na(boxHigh) ? str.tostring(boxLow, format.mintick) + " – " + str.tostring(boxHigh, format.mintick) : "-"
+    string rsRatText = na(rsRating) ? "N/A" : str.tostring(rsRating) + " / 99"
+    string volText   = na(volRatio) ? "N/A" : str.tostring(volRatio, "0.00") + "x" + (volRatio >= volMult ? " (High)" : "")
 
     table.cell(dash, 0, 0, headerTitle, text_color=color.white, bgcolor=stageColor, text_size=size.normal, text_halign=text.align_center)
     table.cell(dash, 0, 1, headerSub, text_color=#E5E7EB, bgcolor=bgSub, text_size=size.small, text_halign=text.align_left)
@@ -353,8 +445,11 @@ if showTable and not na(dash) and barstate.islast and not na(stage)
     table.cell(dash, 0, 6, "Mansfield RS vs " + benchSymbol, text_color=txtDim, bgcolor=bgDark, text_size=size.small, text_halign=text.align_left)
     table.cell(dash, 1, 6, fmtSigned(mansfieldRS, ""), text_color=rsCol, bgcolor=bgDark, text_size=size.small, text_halign=text.align_center)
 
-    table.cell(dash, 0, 7, volPrefix + " volume vs avg", text_color=txtDim, bgcolor=bgDark, text_size=size.small, text_halign=text.align_left)
-    table.cell(dash, 1, 7, volText, text_color=volCol, bgcolor=bgDark, text_size=size.small, text_halign=text.align_center)
+    table.cell(dash, 0, 7, "RS Rating (1–99)", text_color=txtDim, bgcolor=bgDark, text_size=size.small, text_halign=text.align_left)
+    table.cell(dash, 1, 7, rsRatText, text_color=rsRatCol, bgcolor=bgDark, text_size=size.small, text_halign=text.align_center)
+
+    table.cell(dash, 0, 8, volPrefix + " volume vs avg", text_color=txtDim, bgcolor=bgDark, text_size=size.small, text_halign=text.align_left)
+    table.cell(dash, 1, 8, volText, text_color=volCol, bgcolor=bgDark, text_size=size.small, text_halign=text.align_center)
 
 // ============================================================================
 // ALERTS (USE "ONCE PER BAR CLOSE" FOR ALERTCONDITIONS)
@@ -366,8 +461,10 @@ alertcondition(volBreakout,                 title="Stage 2 Volume-Confirmed Brea
 alertcondition(aPlusBreakout,               title="Stage 2 A+ Breakout (Vol + Positive RS)", message="{{ticker}} ({{interval}}): Stage 2 A+ BREAKOUT (Volume + Positive Mansfield RS) at {{close}}")
 alertcondition(stageChanged and stage == 3, title="Entered Stage 3 (Topping)",               message="{{ticker}} ({{interval}}): Entered Stage 3 (Topping) at {{close}}")
 alertcondition(stageChanged and stage == 4, title="Entered Stage 4 (Declining)",             message="{{ticker}} ({{interval}}): Entered Stage 4 (Declining Breakdown) at {{close}}")
+alertcondition(isRsNewHigh,                 title="RS Line New High",                        message="{{ticker}} ({{interval}}): RS Line hit a new high at {{close}}")
 
 if stageChanged
     string tag = aPlusBreakout ? " [A+ VOL + RS BREAKOUT]" : (volBreakout ? " [VOLUME BREAKOUT]" : "")
-    string alertMsg = syminfo.ticker + " (" + timeframe.period + "): " + stageName(prevStage) + " -> " + stageName(stage) + tag + " | Price: " + str.tostring(close, format.mintick) + " | Mansfield RS: " + fmtSigned(mansfieldRS, "") + " | Vol: " + (na(volRatio) ? "N/A" : str.tostring(volRatio, "0.00") + "x")
+    string rsRatStr = na(rsRating) ? "N/A" : str.tostring(rsRating)
+    string alertMsg = syminfo.ticker + " (" + timeframe.period + "): " + stageName(prevStage) + " -> " + stageName(stage) + tag + " | Price: " + str.tostring(close, format.mintick) + " | Mansfield RS: " + fmtSigned(mansfieldRS, "") + " | RS Rating: " + rsRatStr + " | Vol: " + (na(volRatio) ? "N/A" : str.tostring(volRatio, "0.00") + "x")
     alert(alertMsg, alert.freq_once_per_bar_close)
